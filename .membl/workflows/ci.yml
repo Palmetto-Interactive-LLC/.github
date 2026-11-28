@@ -33,24 +33,31 @@ jobs:
     steps:
       - uses: checkout
         with:
-          # Secret scan (gitleaks) reads the full history.
+          # Secret scan (gitleaks) and pi-deliver-staging-seed.sh read full history.
           fetch-depth: 0
           persist-credentials: false
+      - name: Prepare full history and PyYAML
+        run: |
+          set -euo pipefail
+          if [ -f .git/shallow ]; then
+            git -c credential.helper= fetch --unshallow --quiet https://github.com/Palmetto-Interactive-LLC/.github.git '+refs/heads/*:refs/remotes/origin/*'
+          fi
+          if ! git cat-file -e 0ab85924b9912af8650d7761e269382d66d4c3dd^{commit} 2>/dev/null; then
+            git -c credential.helper= fetch --quiet https://github.com/Palmetto-Interactive-LLC/.github.git 0ab85924b9912af8650d7761e269382d66d4c3dd
+          fi
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            venv="${RUNNER_TEMP:-/tmp}/yaml-venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet --disable-pip-version-check 'PyYAML==6.0.2'
+            echo "$venv/bin" >> "$GITHUB_PATH"
+          fi
       - name: Run make ci
         run: make ci
       - name: Validate workflow YAML
         run: |
           set -euo pipefail
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            venv="${RUNNER_TEMP:-/tmp}/yaml-venv"
-            python3 -m venv "$venv"
-            "$venv/bin/pip" install --quiet --disable-pip-version-check 'PyYAML==6.0.2'
-            py="$venv/bin/python"
-          else
-            py=python3
-          fi
           for f in .github/workflows/*.yml .depot/workflows/*.yml; do
-            "$py" -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$f"
+            python3 -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$f"
           done
 
   # Required check name: CI / ci (gate aggregates base-checks; no soft skip).

@@ -1,6 +1,4 @@
-# Native Membl workflow (v1). Live execution today is .github/workflows/ci.yml
-# (runs-on: membl) until MEMBL-421 lands and the control plane dispatches
-# Check Runs from this file. Keep job id `ci` so the required context stays
+# Native Membl workflow (v1). Keep job id `ci` so the required context stays
 # `CI / ci`.
 version: 1
 name: CI
@@ -18,7 +16,7 @@ concurrency:
 defaults:
   compute:
     intent: balanced
-    size: membl
+    size: membl-x64
 
 env:
   CI: "1"
@@ -31,7 +29,7 @@ jobs:
     timeout-minutes: 20
     compute:
       intent: balanced
-      size: membl
+      size: membl-x64
     steps:
       - uses: checkout
         with:
@@ -40,6 +38,20 @@ jobs:
           persist-credentials: false
       - name: Run make ci
         run: make ci
+      - name: Validate workflow YAML
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            venv="${RUNNER_TEMP:-/tmp}/yaml-venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet --disable-pip-version-check 'PyYAML==6.0.2'
+            py="$venv/bin/python"
+          else
+            py=python3
+          fi
+          for f in .github/workflows/*.yml .depot/workflows/*.yml; do
+            "$py" -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$f"
+          done
 
   # Required check name: CI / ci (gate aggregates base-checks; no soft skip).
   ci:

@@ -1,12 +1,10 @@
-# Required check "CI / ci" on this repository (Depot CI). Runs the shipped
-# workflow snippets against fakes and lints every workflow.
+# Native Membl CI (.membl/workflows/ci.yml) runs `CI / ci` on Membl.
+# Depot triggers are disabled (workflow_dispatch only) to prevent
+# unintended Depot runs and duplicate `CI / ci` check names.
 name: CI
 
 on:
-  pull_request:
-  merge_group:
-  push:
-    branches: [main]
+  workflow_dispatch: {}
 
 permissions: {}
 

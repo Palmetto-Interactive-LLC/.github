@@ -37,7 +37,8 @@
 # is deployed: see the guard job.
 #
 # Callers pin this file by SHA and grant the job
-# `permissions: { contents: write, id-token: write }`.
+# `permissions: { actions: read, contents: write, id-token: write }`. Existing
+# callers keep the permissions of their pinned version until they upgrade.
 #   ECS_DEPLOY_ENABLED               "true" turns delivery on. Anything else skips a staging-mode run
 #                                    quietly. A release on main fails the Guard job instead (the
 #                                    "Require the deploy switch and wiring" step): a skipped release
@@ -271,20 +272,18 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Hold Daytona activation without trusted import provenance
+      - name: Read Daytona promotion mode for guard
+        id: guard-daytona-mode
         if: inputs.daytona-v2-promotion
         shell: bash
         run: |
           set -euo pipefail
-          # BEGIN daytona-provenance-hold
-          # Tested by scripts/tests/pi-deliver-daytona-promotion.sh.
           mode="$(python3 -B scripts/ci/release_daytona_promotion.py mode)"
           case "$mode" in
-            off) ;;
-            on) echo '::error::IMPORT_PROVENANCE_UNAVAILABLE: activation requires a trusted import receipt.'; exit 1 ;;
+            off) echo 'active=false' >> "$GITHUB_OUTPUT" ;;
+            on) echo 'active=true' >> "$GITHUB_OUTPUT" ;;
             *) echo '::error::Invalid Daytona mode.'; exit 1 ;;
           esac
-          # END daytona-provenance-hold
 
       # A release on main must not skip quietly. With the deploy switch off, the head guard
       # below skips Build and Deploy and the run ends green with nothing shipped (membl.io
@@ -394,6 +393,15 @@ jobs:
               out false true ;;
           esac
           # END head-guard
+
+      # A stale guard has no build/deploy job in which to prove the pinned
+      # configuration. Do not report successful promotion without that proof.
+      - name: Refuse unverified stale Daytona promotion
+        if: steps.guard-daytona-mode.outputs.active == 'true' && steps.head.outputs.stale == 'true'
+        shell: bash
+        run: |
+          echo '::error::Cannot verify Daytona promotion for a stale release; dispatch the current protected main revision.'
+          exit 1
 
   build:
     name: Build image
@@ -751,8 +759,9 @@ jobs:
     permissions:
       contents: write # cut the release tag
       id-token: write
-      # Before lifting either provenance hold, grant actions: read here and on
-      # the opted-in caller, and review permission compatibility for all callers.
+      actions: read # Daytona importer provenance and competing-writer checks
+      # Callers upgrading this workflow must grant actions: read; existing SHA
+      # pins retain their previous permissions until individually upgraded.
     outputs:
       version: ${{ steps.cut.outputs.version || needs.build.outputs.version }}
     env:
@@ -795,12 +804,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # BEGIN daytona-mode
+          # Tested by scripts/tests/pi-deliver-daytona-promotion.sh.
           mode="$(python3 -B scripts/ci/release_daytona_promotion.py mode)"
           case "$mode" in on) echo 'active=true' >> "$GITHUB_OUTPUT" ;; off) echo 'active=false' >> "$GITHUB_OUTPUT" ;; *) echo '::error::Invalid Daytona mode.'; exit 1 ;; esac
-          if test "$mode" = on; then
-            echo '::error::IMPORT_PROVENANCE_UNAVAILABLE: activation requires a trusted import receipt.'
-            exit 1
-          fi
+          # END daytona-mode
       - name: Install locked Daytona promotion dependencies
         if: steps.daytona-mode.outputs.active == 'true'
         shell: bash
@@ -903,6 +911,47 @@ jobs:
           done
           echo "Staging runs the digest(s) being released."
 
+      - name: Capture live control baseline for Daytona promotion
+        if: steps.daytona-mode.outputs.active == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          workdir="$RUNNER_TEMP/daytona-promotion"; mkdir -p "$workdir"
+          base="$(aws ecs describe-services --cluster "$CLUSTER" --services membl-runner-control-prod \
+            --query 'services[?status==`ACTIVE`] | [0].taskDefinition' --output text)"
+          [[ "$base" =~ ^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/membl-runner-control-prod:[0-9]+$ ]] \
+            || { echo '::error::Could not capture the exact live control revision.'; exit 1; }
+          printf '%s\n' "$base" > "$workdir/baseline"
+          aws ecs describe-task-definition --task-definition "$base" --include TAGS --output json > "$workdir/source.json"
+
+      - name: Verify Daytona configuration on a skipped release
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/daytona-promotion"
+          python3 -B scripts/ci/release_daytona_promotion.py check-skip \
+            --baseline "$(cat "$workdir/baseline")" --source "$workdir/source.json"
+
+      - name: Prove Daytona import provenance before release creation
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/release_daytona_promotion.py prove-import
+
+      - name: Configure image credentials for Daytona release proof
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6.2.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: deliver-${{ inputs.mode }}-${{ github.run_id }}
+          role-to-assume: ${{ inputs.push-role-arn }}
+          unset-current-credentials: true
+
       # Cut under the deploy lock and after the re-check, so a deploy that is
       # skipped leaves no tag behind, and the newest tag stays the newest
       # commit prod was sent. A rollback cuts no tag: it redeploys a prior
@@ -944,40 +993,6 @@ jobs:
             gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" \
               --generate-notes --notes "$notes"
           fi
-
-      - name: Capture live control baseline for Daytona promotion
-        if: steps.daytona-mode.outputs.active == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          workdir="$RUNNER_TEMP/daytona-promotion"; mkdir -p "$workdir"
-          base="$(aws ecs describe-services --cluster "$CLUSTER" --services membl-runner-control-prod \
-            --query 'services[?status==`ACTIVE`] | [0].taskDefinition' --output text)"
-          [[ "$base" =~ ^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/membl-runner-control-prod:[0-9]+$ ]] \
-            || { echo '::error::Could not capture the exact live control revision.'; exit 1; }
-          printf '%s\n' "$base" > "$workdir/baseline"
-          aws ecs describe-task-definition --task-definition "$base" --include TAGS --output json > "$workdir/source.json"
-
-      - name: Verify Daytona configuration on a skipped release
-        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          workdir="$RUNNER_TEMP/daytona-promotion"
-          python3 -B scripts/ci/release_daytona_promotion.py check-skip \
-            --baseline "$(cat "$workdir/baseline")" --source "$workdir/source.json"
-
-      - name: Configure image credentials for Daytona release proof
-        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
-        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6.2.2
-        with:
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: deliver-${{ inputs.mode }}-${{ github.run_id }}
-          role-to-assume: ${{ inputs.push-role-arn }}
-          unset-current-credentials: true
 
       - name: Prove Daytona baseline and release images
         if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'

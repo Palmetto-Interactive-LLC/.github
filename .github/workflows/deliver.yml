@@ -112,6 +112,10 @@ on:
           anything else is refused. Empty promotes the image of this commit.
         type: string
         default: ""
+      daytona-v2-promotion:
+        description: Promote the qualified Daytona configuration for the membl-runner control service during a normal production release.
+        type: boolean
+        default: false
       migrate-command:
         description: Optional pre-deploy migration, run once per environment as a one-off ECS task. A string runs under "sh -c", a JSON array is the exact command.
         type: string
@@ -197,7 +201,7 @@ jobs:
   guard:
     name: Guard
     # ECS_DEPLOY_ENABLED arrives as an input and is read in a step.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || inputs.daytona-v2-promotion
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     permissions:
@@ -235,6 +239,52 @@ jobs:
               fi ;;
             *) echo "::error::mode must be staging or release."; exit 1 ;;
           esac
+
+      - name: Validate Daytona promotion context
+        if: inputs.daytona-v2-promotion
+        shell: bash
+        env:
+          APP: ${{ inputs.app }}
+          MODE: ${{ inputs.mode }}
+          DIGEST: ${{ inputs.digest }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SERVICES: ${{ inputs.services }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          # BEGIN daytona-context
+          # Tested by scripts/tests/pi-deliver-daytona-promotion.sh.
+          if test "$GITHUB_REPOSITORY" != Palmetto-Interactive-LLC/membl-runner \
+            || test "$APP" != membl-runner || test "$MODE" != release \
+            || test -n "$DIGEST" || { test -n "$ENVIRONMENT" && test "$ENVIRONMENT" != production; } \
+            || test "$GITHUB_EVENT_NAME" != workflow_dispatch || test "$GITHUB_REF" != refs/heads/main \
+            || test "$REF_PROTECTED" != true \
+            || ! jq -e 'type == "array" and all(.[]; type == "string") and ([.[] | select(. == "membl-runner-control")] | length == 1)' <<<"$SERVICES" >/dev/null; then
+            echo '::error::Daytona promotion requires the protected main production membl-runner release with exactly one control service.'
+            exit 1
+          fi
+          # END daytona-context
+
+      - name: Checkout caller revision for Daytona guard
+        if: inputs.daytona-v2-promotion
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Hold Daytona activation without trusted import provenance
+        if: inputs.daytona-v2-promotion
+        shell: bash
+        run: |
+          set -euo pipefail
+          # BEGIN daytona-provenance-hold
+          # Tested by scripts/tests/pi-deliver-daytona-promotion.sh.
+          mode="$(python3 -B scripts/ci/release_daytona_promotion.py mode)"
+          case "$mode" in
+            off) ;;
+            on) echo '::error::IMPORT_PROVENANCE_UNAVAILABLE: activation requires a trusted import receipt.'; exit 1 ;;
+            *) echo '::error::Invalid Daytona mode.'; exit 1 ;;
+          esac
+          # END daytona-provenance-hold
 
       # A release on main must not skip quietly. With the deploy switch off, the head guard
       # below skips Build and Deploy and the run ends green with nothing shipped (membl.io
@@ -701,6 +751,8 @@ jobs:
     permissions:
       contents: write # cut the release tag
       id-token: write
+      # Before lifting either provenance hold, grant actions: read here and on
+      # the opted-in caller, and review permission compatibility for all callers.
     outputs:
       version: ${{ steps.cut.outputs.version || needs.build.outputs.version }}
     env:
@@ -722,12 +774,41 @@ jobs:
       # Service name -> the secret names it may serve with, set per repo. The
       # secret guard fails a revision with any other secret.
       SERVING_SECRETS: ${{ inputs.serving-secrets }}
+      RELEASE_CLUSTER: ${{ inputs.cluster }}
+      RELEASE_ENVIRONMENT: ${{ inputs.environment != '' && inputs.environment || (inputs.mode == 'release' && 'production' || 'staging') }}
+      ECS_DEPLOY_ENABLED: ${{ inputs.deploy-enabled }}
     steps:
       # Membl Meleys runner guests lacked /dev/fd until membl-runner #373's host image is live, and this
       # workflow uses bash process substitution. A no-op wherever /dev/fd already exists.
       - name: Ensure /dev/fd
         shell: bash
         run: '[ -e /dev/fd ] || sudo ln -s /proc/self/fd /dev/fd || true'
+      - name: Checkout exact caller revision for Daytona promotion
+        if: inputs.daytona-v2-promotion
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read Daytona promotion mode
+        id: daytona-mode
+        if: inputs.daytona-v2-promotion
+        shell: bash
+        run: |
+          set -euo pipefail
+          mode="$(python3 -B scripts/ci/release_daytona_promotion.py mode)"
+          case "$mode" in on) echo 'active=true' >> "$GITHUB_OUTPUT" ;; off) echo 'active=false' >> "$GITHUB_OUTPUT" ;; *) echo '::error::Invalid Daytona mode.'; exit 1 ;; esac
+          if test "$mode" = on; then
+            echo '::error::IMPORT_PROVENANCE_UNAVAILABLE: activation requires a trusted import receipt.'
+            exit 1
+          fi
+      - name: Install locked Daytona promotion dependencies
+        if: steps.daytona-mode.outputs.active == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/daytona-promotion-venv"
+          "$RUNNER_TEMP/daytona-promotion-venv/bin/pip" install --disable-pip-version-check --require-hashes -r scripts/ci/native-log-pilot-requirements.txt
+          echo "$RUNNER_TEMP/daytona-promotion-venv/bin" >> "$GITHUB_PATH"
       # The environment-scoped ECS_DEPLOY_ROLE_ARN (pi-platform split deploy roles:
       # one role per environment, trusting only environment:<name>) wins over the
       # input, which the caller resolves at repository level.
@@ -864,12 +945,70 @@ jobs:
               --generate-notes --notes "$notes"
           fi
 
+      - name: Capture live control baseline for Daytona promotion
+        if: steps.daytona-mode.outputs.active == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          workdir="$RUNNER_TEMP/daytona-promotion"; mkdir -p "$workdir"
+          base="$(aws ecs describe-services --cluster "$CLUSTER" --services membl-runner-control-prod \
+            --query 'services[?status==`ACTIVE`] | [0].taskDefinition' --output text)"
+          [[ "$base" =~ ^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/membl-runner-control-prod:[0-9]+$ ]] \
+            || { echo '::error::Could not capture the exact live control revision.'; exit 1; }
+          printf '%s\n' "$base" > "$workdir/baseline"
+          aws ecs describe-task-definition --task-definition "$base" --include TAGS --output json > "$workdir/source.json"
+
+      - name: Verify Daytona configuration on a skipped release
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/daytona-promotion"
+          python3 -B scripts/ci/release_daytona_promotion.py check-skip \
+            --baseline "$(cat "$workdir/baseline")" --source "$workdir/source.json"
+
+      - name: Configure image credentials for Daytona release proof
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6.2.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: deliver-${{ inputs.mode }}-${{ github.run_id }}
+          role-to-assume: ${{ inputs.push-role-arn }}
+          unset-current-credentials: true
+
+      - name: Prove Daytona baseline and release images
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.cut.outputs.version || needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          workdir="$RUNNER_TEMP/daytona-promotion"
+          python3 -B scripts/ci/release_daytona_promotion.py prove --source "$workdir/source.json" \
+            --target-release "$VERSION" --proof "$workdir/proof.json"
+
+      - name: Restore ECS credentials after Daytona release proof
+        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6.2.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: deliver-${{ inputs.mode }}-${{ github.run_id }}
+          role-to-assume: ${{ vars.ECS_DEPLOY_ROLE_ARN || inputs.deploy-role-arn }}
+          unset-current-credentials: true
+
       - name: Register task definitions with the new image
         id: register
         if: steps.recheck.outputs.skip != 'true'
         shell: bash
         env:
           VERSION: ${{ steps.cut.outputs.version || needs.build.outputs.version }}
+          GH_TOKEN: ${{ steps.daytona-mode.outputs.active == 'true' && github.token || '' }}
+          DAYTONA_PROMOTION: ${{ steps.daytona-mode.outputs.active }}
         run: |
           set -euo pipefail
           if test -n "$SERVICES_INPUT"; then services="$SERVICES_INPUT"; else services="$(jq -nc --arg a "$APP" '[$a]')"; fi
@@ -937,6 +1076,15 @@ jobs:
             echo "Runtime platform for ${family}: ${cpu_arch}"
             # END runtime-platform
             test "$swapped" -gt 0 || { echo "::error::No container in ${family} matched an image in this build (containers: $(jq -r '[.containerDefinitions[].name] | join(", ")' "$workdir/${family}.json"))."; exit 1; }
+            if test "$DAYTONA_PROMOTION" = true && test "$family" = membl-runner-control-prod; then
+              promotion="$RUNNER_TEMP/daytona-promotion"
+              baseline="$(cat "$promotion/baseline")"
+              test "$base" = "$baseline" || { echo '::error::Control baseline changed during release proof.'; exit 1; }
+              target_image="$(jq -er '[.[] | select(.repo == "membl-runner/control") | .ref] | if length == 1 then .[0] else error("expected one control image") end' <<<"$IMAGES")"
+              python3 -B scripts/ci/release_daytona_promotion.py prepare --baseline "$baseline" \
+                --source "$promotion/source.json" --target "$workdir/${family}.json" --proof "$promotion/proof.json" \
+                --target-image "$target_image" --target-release "$VERSION"
+            fi
             # BEGIN secret-guard
             # A serving revision may hold only the secrets declared for this
             # service (ECS_SERVING_SECRETS), and never a migrator secret in
@@ -986,12 +1134,55 @@ jobs:
               echo "::warning::ECS_SERVING_SECRETS is not set in this repository, so only the migrator check ran for ${family}."
             fi
             # END secret-guard
-            arn="$(aws ecs register-task-definition --cli-input-json "file://$workdir/${family}.json" \
-              --query taskDefinition.taskDefinitionArn --output text)"
+            if test "$DAYTONA_PROMOTION" = true && test "$family" = membl-runner-control-prod; then
+              receipt="$RUNNER_TEMP/daytona-promotion-receipt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+              write_receipt() {
+                jq -n --arg state "$1" --arg baseline "$base" --arg target "${2:-}" \
+                  --arg session "deliver-${MODE}-${GITHUB_RUN_ID}" --arg run "$GITHUB_RUN_ID" \
+                  --arg attempt "$GITHUB_RUN_ATTEMPT" --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                  '{state:$state, baseline:$baseline, target:$target, session:$session, run_id:$run, run_attempt:$attempt, time:$time}' > "$receipt.tmp"
+                mv -f "$receipt.tmp" "$receipt"
+              }
+              umask 077
+              write_receipt registering
+              if ! arn="$(AWS_MAX_ATTEMPTS=1 aws ecs register-task-definition --cli-input-json "file://$workdir/${family}.json" --query taskDefinition.taskDefinitionArn --output text)" \
+                || ! [[ "$arn" =~ ^arn:aws:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/membl-runner-control-prod:[0-9]+$ ]]; then
+                write_receipt registration_unknown
+                echo '::error::Registration outcome unknown. Inspect CloudTrail RegisterTaskDefinition for this run’s deploy role session before retry or deletion.'
+                exit 1
+              fi
+              write_receipt registered "$arn"
+              python3 -B scripts/ci/release_daytona_promotion.py registered --baseline "$base" --target "$arn" --expected "$workdir/${family}.json"
+            else
+              arn="$(aws ecs register-task-definition --cli-input-json "file://$workdir/${family}.json" \
+                --query taskDefinition.taskDefinitionArn --output text)"
+            fi
             echo "Registered ${arn} (${swapped} container image(s) updated)"
             deploy="$(jq -c --arg family "$family" --arg arn "$arn" '. + [{family:$family, arn:$arn}]' <<<"$deploy")"
           done
           echo "deploy=${deploy}" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve Daytona registration receipt
+        id: daytona-receipt
+        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/daytona-promotion-receipt-${{ github.run_id }}-${{ github.run_attempt }}.json
+          key: daytona-promotion-receipt-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report Daytona receipt recovery
+        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped'
+        shell: bash
+        env:
+          CACHE_OUTCOME: ${{ steps.daytona-receipt.outcome }}
+        run: |
+          if test -s "$RUNNER_TEMP/daytona-promotion-receipt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"; then
+            echo "Daytona registration receipt cache: ${CACHE_OUTCOME}; key daytona-promotion-receipt-v1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}."
+          else
+            echo 'No Daytona registration receipt was created.'
+          fi
+          echo "Inspect CloudTrail RegisterTaskDefinition events for session deliver-${MODE}-${GITHUB_RUN_ID} before retry or deletion if registration is unknown."
 
       - name: Run pre-deploy migration
         id: migrate
@@ -1140,6 +1331,8 @@ jobs:
         shell: bash
         env:
           DEPLOY: ${{ steps.register.outputs.deploy }}
+          GH_TOKEN: ${{ steps.daytona-mode.outputs.active == 'true' && github.token || '' }}
+          DAYTONA_PROMOTION: ${{ steps.daytona-mode.outputs.active }}
         run: |
           set -euo pipefail
           while read -r item; do
@@ -1159,6 +1352,10 @@ jobs:
               fi
             fi
             # END staging-wake
+            if test "$DAYTONA_PROMOTION" = true && test "$family" = membl-runner-control-prod; then
+              baseline="$(cat "$RUNNER_TEMP/daytona-promotion/baseline")"
+              python3 -B scripts/ci/release_daytona_promotion.py admit --baseline "$baseline"
+            fi
             aws ecs update-service --cluster "$CLUSTER" --service "$family" --task-definition "$arn" ${count[@]+"${count[@]}"} >/dev/null
             echo "Updated ${family} -> ${arn##*/}"
           done < <(jq -c '.[]' <<<"$DEPLOY")
@@ -1199,6 +1396,10 @@ jobs:
                   and .desiredCount >= 1' <<<"$svc")"
               if test "$ok" = "true"; then
                 echo "${family} is stable on ${arn##*/} ($(jq -r .runningCount <<<"$svc") running)."
+                if test "$DAYTONA_PROMOTION" = true && test "$family" = membl-runner-control-prod; then
+                  python3 -B scripts/ci/release_daytona_promotion.py verify --target "$arn" \
+                    --expected "$RUNNER_TEMP/taskdefs/${family}.json"
+                fi
                 break
               fi
               if test "$SECONDS" -ge "$deadline"; then
@@ -1209,6 +1410,11 @@ jobs:
               sleep 5
             done
           done < <(jq -c '.[]' <<<"$DEPLOY")
+
+      - name: Remove private Daytona proof files
+        if: always() && steps.daytona-mode.outputs.active == 'true'
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/daytona-promotion"
 
       # Optional: mark the prod deploy on PostHog charts. Skipped unless both the
       # project id and the annotation key are set. Never fails the deploy.

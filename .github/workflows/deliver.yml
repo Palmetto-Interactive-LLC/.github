@@ -1375,7 +1375,27 @@ jobs:
               baseline="$(cat "$RUNNER_TEMP/daytona-promotion/baseline")"
               python3 -B scripts/ci/release_daytona_promotion.py admit --baseline "$baseline"
             fi
-            aws ecs update-service --cluster "$CLUSTER" --service "$family" --task-definition "$arn" ${count[@]+"${count[@]}"} >/dev/null
+            # BEGIN daytona-update-outcome
+            # Tested by scripts/tests/pi-deliver-daytona-update.sh.
+            if test "$DAYTONA_PROMOTION" = true && test "$family" = membl-runner-control-prod; then
+              if ! AWS_MAX_ATTEMPTS=1 aws ecs update-service --cluster "$CLUSTER" --service "$family" \
+                --task-definition "$arn" ${count[@]+"${count[@]}"} >/dev/null; then
+                if ! observed="$(AWS_MAX_ATTEMPTS=1 aws ecs describe-services --cluster "$CLUSTER" --services "$family" --output json 2>/dev/null)" \
+                  || ! jq -e --arg family "$family" --arg arn "$arn" '
+                    (.failures | type == "array" and length == 0)
+                    and (.services | type == "array" and length == 1)
+                    and .services[0].status == "ACTIVE"
+                    and .services[0].serviceName == $family
+                    and .services[0].taskDefinition == $arn' <<<"$observed" >/dev/null 2>&1; then
+                  echo '::error::UPDATE_OUTCOME_UNKNOWN: inspect the ECS service and CloudTrail UpdateService event before retrying.'
+                  exit 1
+                fi
+                echo "Update response was unavailable; ${family} has adopted ${arn##*/}. Checking rollout."
+              fi
+            else
+              aws ecs update-service --cluster "$CLUSTER" --service "$family" --task-definition "$arn" ${count[@]+"${count[@]}"} >/dev/null
+            fi
+            # END daytona-update-outcome
             echo "Updated ${family} -> ${arn##*/}"
           done < <(jq -c '.[]' <<<"$DEPLOY")
 

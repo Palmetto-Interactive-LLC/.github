@@ -964,14 +964,14 @@ jobs:
           # END daytona-transition
 
       - name: Prove Daytona import provenance before release creation
-        if: steps.daytona-transition.outputs.pending == 'true'
+        if: steps.daytona-transition.outputs.pending == 'true' && steps.recheck.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/ci/release_daytona_promotion.py prove-import
 
       - name: Receive bounded Daytona preflight proof
-        if: steps.daytona-transition.outputs.pending == 'true'
+        if: steps.daytona-transition.outputs.pending == 'true' && steps.recheck.outputs.skip != 'true'
         shell: bash
         env:
           DAYTONA_PROOF_JSON: ${{ inputs.daytona-v2-proof }}
@@ -1026,7 +1026,7 @@ jobs:
           fi
 
       - name: Verify Daytona release against preflight proof
-        if: steps.daytona-transition.outputs.pending == 'true'
+        if: steps.daytona-transition.outputs.pending == 'true' && steps.recheck.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1207,7 +1207,7 @@ jobs:
 
       - name: Preserve Daytona registration receipt
         id: daytona-receipt
-        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped'
+        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped' && steps.recheck.outputs.skip != 'true'
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -1215,7 +1215,7 @@ jobs:
           key: daytona-promotion-receipt-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Report Daytona receipt recovery
-        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped'
+        if: always() && steps.daytona-mode.outputs.active == 'true' && steps.register.outcome != 'skipped' && steps.recheck.outputs.skip != 'true'
         shell: bash
         env:
           CACHE_OUTCOME: ${{ steps.daytona-receipt.outcome }}

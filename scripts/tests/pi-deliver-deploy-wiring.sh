@@ -73,7 +73,9 @@ grep -qx "        if: inputs.mode == 'release'" <<<"$step" && ok "the step runs 
 grep -q 'continue-on-error' <<<"$step" && bad "the step has continue-on-error" || ok "the step cannot be made to pass"
 grep -qx '          DEPLOY_ENABLED: ${{ inputs.deploy-enabled }}' <<<"$step" && ok "the step reads deploy-enabled" || bad "the step does not read deploy-enabled"
 grep -qx '          PUSH_ROLE_ARN: ${{ inputs.push-role-arn }}' <<<"$step" && ok "the step reads push-role-arn" || bad "the step does not read push-role-arn"
-grep -qx "    if: github.ref == 'refs/heads/main'" <<<"$guard" && ok "the Guard job runs on refs/heads/main" || bad "the Guard job is not limited to refs/heads/main"
+grep -qx "    if: github.ref == 'refs/heads/main' || inputs.daytona-v2-promotion || inputs.daytona-v2-proof != ''" <<<"$guard" \
+  && ok "the Guard runs on main and rejects unsupported Daytona requests on other refs" \
+  || bad "the Guard does not cover main and unsupported Daytona requests"
 
 line() { grep -n -F -- "$1" <<<"$guard" | head -n 1 | cut -d: -f1; }
 mode_at="$(line '- name: Check the delivery mode')" wiring_at="$(line "- name: $step_name")" head_at="$(line '- name: Skip a commit that would roll a service back')"

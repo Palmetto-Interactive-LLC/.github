@@ -61,6 +61,8 @@ import pathlib, re, sys
 s = pathlib.Path(sys.argv[1]).read_text()
 assert 'daytona-v2-promotion:\n' in s
 assert re.search(r'(?ms)^      daytona-v2-promotion:\n(?:(?!^      \S).)*^        type: boolean\n        default: false$', s)
+assert re.search(r'(?ms)^      daytona-v2-proof:\n(?:(?!^      \S).)*^        type: string\n        default: ""$', s)
+assert "inputs.daytona-v2-proof != '' && !inputs.daytona-v2-promotion" in s
 assert "if: inputs.daytona-v2-promotion" in s
 assert s.index('Read Daytona promotion mode') < s.index('Cut the release (tag and GitHub Release)')
 assert 'actions: read # Daytona importer provenance and competing-writer checks' in s
@@ -68,10 +70,14 @@ assert s.index('release_daytona_promotion.py prove-import') < s.index('Cut the r
 assert "steps.guard-daytona-mode.outputs.active == 'true' && steps.head.outputs.stale == 'true'" in s
 assert "steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip == 'true'" in s
 assert 'release_daytona_promotion.py check-skip' in s
-assert s.index('Capture live control baseline for Daytona promotion') < s.index('Configure image credentials for Daytona release proof')
-assert s.index('Configure image credentials for Daytona release proof') < s.index('release_daytona_promotion.py prove --source')
-assert s.index('Cut the release (tag and GitHub Release)') < s.index('release_daytona_promotion.py prove --source') < s.index('Restore ECS credentials after Daytona release proof')
-assert s.index('Restore ECS credentials after Daytona release proof') < s.index('release_daytona_promotion.py prepare')
+assert s.index('Capture live control baseline for Daytona promotion') < s.index('release_daytona_promotion.py receive')
+assert s.index('release_daytona_promotion.py receive') < s.index('Cut the release (tag and GitHub Release)')
+assert 'release_daytona_promotion.py receive --baseline "$(cat "$workdir/baseline")"' in s
+assert '--source "$workdir/source.json" --proof "$workdir/proof.json"' in s
+assert s.index('Cut the release (tag and GitHub Release)') < s.index('release_daytona_promotion.py prove --target-release') < s.index('release_daytona_promotion.py prepare')
+assert 'Configure image credentials for Daytona release proof' not in s
+assert 'Restore ECS credentials after Daytona release proof' not in s
+assert 'DAYTONA_PROOF_JSON: ${{ inputs.daytona-v2-proof }}' in s
 assert s.index('release_daytona_promotion.py prepare') < s.index('write_receipt registering') < s.index('aws ecs register-task-definition --cli-input-json', s.index('write_receipt registering'))
 assert s.index('write_receipt registered') < s.index('release_daytona_promotion.py registered')
 assert s.index('release_daytona_promotion.py admit') < s.index('aws ecs update-service')

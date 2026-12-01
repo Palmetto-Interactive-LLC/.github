@@ -56,6 +56,30 @@ for mode in off on invalid; do
   fi
 done
 
+awk '/# BEGIN daytona-transition/{on=1} on{print} /# END daytona-transition/{on=0}' "$workflow" | sed -E 's/^ {10}//' > "$work/transition.sh"
+grep -q 'END daytona-transition' "$work/transition.sh"
+mkdir -p "$work/daytona-promotion"
+printf 'baseline\n' > "$work/daytona-promotion/baseline"
+cat > "$work/python3" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$TEST_LOG"
+test "$TEST_TRANSITION" != failure || exit 1
+printf '%s\n' "$TEST_TRANSITION"
+STUB
+chmod +x "$work/python3"
+for transition in true false invalid failure; do
+  rc=0
+  : > "$work/output"
+  PATH="$work:$PATH" TEST_TRANSITION="$transition" TEST_LOG="$work/call" RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/output" \
+    bash -euo pipefail "$work/transition.sh" >/dev/null 2>&1 || rc=$?
+  if test "$transition" = true || test "$transition" = false; then
+    test "$rc" = 0 && grep -qx "pending=$transition" "$work/output" || { echo "FAIL transition=$transition rc=$rc" >&2; exit 1; }
+    grep -q -- 'transition --baseline baseline --source ' "$work/call" || { echo 'FAIL transition did not receive locked baseline' >&2; exit 1; }
+  else
+    test "$rc" != 0 || { echo "FAIL transition=$transition accepted" >&2; exit 1; }
+  fi
+done
+
 python3 - "$workflow" <<'PY'
 import pathlib, re, sys
 s = pathlib.Path(sys.argv[1]).read_text()
@@ -70,6 +94,11 @@ assert s.index('release_daytona_promotion.py prove-import') < s.index('Cut the r
 assert "steps.guard-daytona-mode.outputs.active == 'true' && steps.head.outputs.stale == 'true'" in s
 assert "steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip == 'true'" in s
 assert 'release_daytona_promotion.py check-skip' in s
+assert s.index('Capture live control baseline for Daytona promotion') < s.index('release_daytona_promotion.py transition') < s.index('release_daytona_promotion.py prove-import')
+for name in ('Prove Daytona import provenance before release creation', 'Receive bounded Daytona preflight proof', 'Verify Daytona release against preflight proof'):
+    assert "if: steps.daytona-transition.outputs.pending == 'true'" in s.split('- name: ' + name, 1)[1].split('\n      - name:', 1)[0]
+assert 'release_daytona_promotion.py check-matched --baseline' in s
+assert 'test "$DAYTONA_TRANSITION" = false' in s
 assert s.index('Capture live control baseline for Daytona promotion') < s.index('release_daytona_promotion.py receive')
 assert s.index('release_daytona_promotion.py receive') < s.index('Cut the release (tag and GitHub Release)')
 assert 'release_daytona_promotion.py receive --baseline "$(cat "$workdir/baseline")"' in s

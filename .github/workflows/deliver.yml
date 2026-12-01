@@ -947,15 +947,31 @@ jobs:
           python3 -B scripts/ci/release_daytona_promotion.py check-skip \
             --baseline "$(cat "$workdir/baseline")" --source "$workdir/source.json"
 
-      - name: Prove Daytona import provenance before release creation
+      - name: Detect Daytona configuration transition under lock
+        id: daytona-transition
         if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # BEGIN daytona-transition
+          # Tested by scripts/tests/pi-deliver-daytona-promotion.sh.
+          workdir="$RUNNER_TEMP/daytona-promotion"
+          transition="$(python3 -B scripts/ci/release_daytona_promotion.py transition \
+            --baseline "$(cat "$workdir/baseline")" --source "$workdir/source.json")"
+          case "$transition" in true|false) echo "pending=$transition" >> "$GITHUB_OUTPUT" ;; *) echo '::error::Invalid Daytona transition result.'; exit 1 ;; esac
+          # END daytona-transition
+
+      - name: Prove Daytona import provenance before release creation
+        if: steps.daytona-transition.outputs.pending == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/ci/release_daytona_promotion.py prove-import
 
       - name: Receive bounded Daytona preflight proof
-        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        if: steps.daytona-transition.outputs.pending == 'true'
         shell: bash
         env:
           DAYTONA_PROOF_JSON: ${{ inputs.daytona-v2-proof }}
@@ -1010,7 +1026,7 @@ jobs:
           fi
 
       - name: Verify Daytona release against preflight proof
-        if: steps.daytona-mode.outputs.active == 'true' && steps.recheck.outputs.skip != 'true'
+        if: steps.daytona-transition.outputs.pending == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1028,6 +1044,7 @@ jobs:
           VERSION: ${{ steps.cut.outputs.version || needs.build.outputs.version }}
           GH_TOKEN: ${{ steps.daytona-mode.outputs.active == 'true' && github.token || '' }}
           DAYTONA_PROMOTION: ${{ steps.daytona-mode.outputs.active }}
+          DAYTONA_TRANSITION: ${{ steps.daytona-transition.outputs.pending }}
         run: |
           set -euo pipefail
           if test -n "$SERVICES_INPUT"; then services="$SERVICES_INPUT"; else services="$(jq -nc --arg a "$APP" '[$a]')"; fi
@@ -1100,9 +1117,16 @@ jobs:
               baseline="$(cat "$promotion/baseline")"
               test "$base" = "$baseline" || { echo '::error::Control baseline changed during release proof.'; exit 1; }
               target_image="$(jq -er '[.[] | select(.repo == "membl-runner/control") | .ref] | if length == 1 then .[0] else error("expected one control image") end' <<<"$IMAGES")"
-              python3 -B scripts/ci/release_daytona_promotion.py prepare --baseline "$baseline" \
-                --source "$promotion/source.json" --target "$workdir/${family}.json" --proof "$promotion/proof.json" \
-                --target-image "$target_image" --target-release "$VERSION"
+              if test "$DAYTONA_TRANSITION" = true; then
+                python3 -B scripts/ci/release_daytona_promotion.py prepare --baseline "$baseline" \
+                  --source "$promotion/source.json" --target "$workdir/${family}.json" --proof "$promotion/proof.json" \
+                  --target-image "$target_image" --target-release "$VERSION"
+              else
+                test "$DAYTONA_TRANSITION" = false || { echo '::error::Daytona transition state is unavailable.'; exit 1; }
+                python3 -B scripts/ci/release_daytona_promotion.py check-matched --baseline "$baseline" \
+                  --source "$promotion/source.json" --target "$workdir/${family}.json" \
+                  --target-image "$target_image" --target-release "$VERSION"
+              fi
             fi
             # BEGIN secret-guard
             # A serving revision may hold only the secrets declared for this

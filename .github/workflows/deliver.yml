@@ -447,9 +447,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up QEMU (multi-arch builds)
+      - name: Set up QEMU binfmt (cross-arch builds)
         if: inputs.mode == 'staging' && contains(inputs.platforms, 'arm64')
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != "aarch64" ]; then
+            docker run --privileged --rm tonistiigi/binfmt --install arm64
+          fi
 
       - name: Set up Docker Buildx
         if: inputs.mode == 'staging'

@@ -8,8 +8,9 @@
 #     staging, or production in release mode), so the OIDC subject is
 #     repo:<owner>/<repo>:environment:<name> and production can require a reviewer.
 #     A staging deploy shows the staging-url input as the environment URL.
-#   - depot build authenticates with Depot OIDC (trust relationship on the Depot
-#     project) or, as a fallback, the optional depot_token secret.
+#   - Images are built natively on the Membl runner with Docker Buildx
+#     (docker/setup-buildx-action + ECR registry BuildKit cache). No Depot
+#     dependency or external builder raw-IP dialing.
 #   - Repo variables are GitHub variables and resolve in the caller, which still
 #     passes them as inputs.
 #
@@ -194,7 +195,6 @@ permissions: {}
 
 env:
   AWS_REGION: us-east-1
-  DEPOT_PROJECT_ID: 3bhs1495zg
 
 jobs:
   # Mode check and rollback check. A re-run of an old run, or a queued older run,
@@ -447,11 +447,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Puts the depot CLI on PATH. depot build authenticates with Depot OIDC
-      # (id-token: write plus a trust relationship on the Depot project) or the
-      # optional depot_token secret.
-      - name: Set up Depot
-        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1
+      - name: Set up QEMU (multi-arch builds)
+        if: inputs.mode == 'staging' && contains(inputs.platforms, 'arm64')
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        if: inputs.mode == 'staging'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Validate
         shell: bash
@@ -529,7 +531,6 @@ jobs:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
           MAIN_CONTAINER: ${{ inputs.container-name }}
           PLATFORMS: ${{ inputs.platforms }}
-          DEPOT_TOKEN: ${{ secrets.depot_token }}
           PINS: ${{ steps.rollback.outputs.pins }}
           ROLLBACK_TAG: ${{ steps.rollback.outputs.tag }}
         run: |
@@ -561,28 +562,24 @@ jobs:
               if test "$MODE" != "staging"; then
                 echo "::error::${repo}:${SOURCE_SHA} is not in ECR. A release never builds: let the staging deploy of this commit finish first."; exit 1
               fi
-              echo "::group::Build ${repo} (${PLATFORMS})"
+              echo "::group::Build ${repo} (${PLATFORMS}) natively on Membl Buildx"
               # No attestations: one platform gives one plain image manifest, two
               # give an index holding only the two platform manifests. The digest
               # promoted to prod is that manifest or index.
-              # Depot's OIDC sign-in sometimes fails with "missing API token" before the
-              # build starts. Retry that once; any other failure stops here.
-              build_log="$(mktemp)"
-              for attempt in 1 2; do
-                if depot build --project "$DEPOT_PROJECT_ID" --platform "$PLATFORMS" --provenance=false --sbom=false \
-                  --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
-                  --label "org.opencontainers.image.source=https://github.com/${SOURCE_REPOSITORY}" \
-                  --file "$dockerfile" --tag "$uri" --push "$context" 2>&1 | tee "$build_log"; then
-                  break
-                fi
-                if test "$attempt" = 1 && grep -q 'missing API token' "$build_log"; then
-                  echo "::warning::Depot sign-in failed with 'missing API token'; retrying once."
-                  sleep 15
-                  continue
-                fi
-                exit 1
-              done
-              rm -f "$build_log"
+              # Use ECR registry BuildKit cache when available; never depend on Depot.
+              cache_ref="${REGISTRY}/${repo}:buildcache"
+              docker buildx build \
+                --platform "$PLATFORMS" \
+                --provenance=false \
+                --sbom=false \
+                --cache-from="type=registry,ref=${cache_ref}" \
+                --cache-to="type=registry,ref=${cache_ref},mode=max" \
+                --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
+                --label "org.opencontainers.image.source=https://github.com/${SOURCE_REPOSITORY}" \
+                --file "$dockerfile" \
+                --tag "$uri" \
+                --push \
+                "$context"
               echo "::endgroup::"
             else
               cat "$err"; echo "::error::Could not check ECR for ${repo}:${SOURCE_SHA}."; exit 1

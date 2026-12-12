@@ -571,14 +571,18 @@ jobs:
               # No attestations: one platform gives one plain image manifest, two
               # give an index holding only the two platform manifests. The digest
               # promoted to prod is that manifest or index.
-              # Use ECR registry BuildKit cache when available; never depend on Depot.
-              cache_ref="${REGISTRY}/${repo}:buildcache"
+              # Use inline BuildKit cache (compatible with immutable ECR tags) seeded from the latest pushed image.
+              prev_tag="$(aws ecr describe-images --repository-name "$repo" --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageTags[0]' --output text 2>/dev/null || true)"
+              cache_args=()
+              if test -n "$prev_tag" && test "$prev_tag" != "None"; then
+                cache_args+=(--cache-from="type=registry,ref=${REGISTRY}/${repo}:${prev_tag}")
+              fi
               docker buildx build \
                 --platform "$PLATFORMS" \
                 --provenance=false \
                 --sbom=false \
-                --cache-from="type=registry,ref=${cache_ref}" \
-                --cache-to="type=registry,ref=${cache_ref},mode=max" \
+                "${cache_args[@]}" \
+                --cache-to="type=inline" \
                 --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
                 --label "org.opencontainers.image.source=https://github.com/${SOURCE_REPOSITORY}" \
                 --file "$dockerfile" \
